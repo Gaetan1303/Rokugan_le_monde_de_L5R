@@ -8,8 +8,23 @@
 import { Server, Socket } from 'socket.io';
 import { RoomService } from './roomService.js';
 import { ScenarioService } from './scenarioService.js';
+import { RoomError } from './roomErrors.js';
+import { InvalidRoomPasswordError } from './roomPassword.js';
+import { toPlayerDto } from '../dto/room.js';
 
 const roomService = new RoomService();
+
+/**
+ * Message d'erreur à renvoyer au client. En production : uniquement les erreurs métier (RoomError...), jamais le
+ * détail d'une erreur interne (SQL, chemins). Hors production : le détail, utile au développement.
+ */
+function safeMessage(error: unknown): string {
+  if (error instanceof RoomError || error instanceof InvalidRoomPasswordError) return error.message;
+  return process.env.NODE_ENV === 'production' ? 'Erreur serveur' : String((error as Error)?.message ?? error);
+}
+
+/** Taille maximale d'une fiche de personnage reçue du client (octets, JSON). */
+const MAX_CHARACTER_BYTES = 200_000;
 const scenarioService = new ScenarioService();
 
 // Gestion des connexions WebSocket pour GameMaster L5R
@@ -71,6 +86,9 @@ function socketHandler(io: Server, wsAuth: any) {
         if (!name || !userData?.authenticated || !userData.userId) {
           return callback && callback({ ok: false, error: 'Authentification requise' });
         }
+        if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 100) {
+          return callback && callback({ ok: false, error: 'Nom de table invalide (1 à 100 caractères)' });
+        }
 
         let scenarioEntityId: string | undefined = undefined;
         if (scenarioId) {
@@ -89,11 +107,13 @@ function socketHandler(io: Server, wsAuth: any) {
         });
 
         const clientRoom = toClientRoom(room);
-        io.emit('room-created', clientRoom);
+        // Une salle privée n'est annoncée qu'à son créateur : pas de diffusion à tous les clients connectés.
+        if (room.isPrivate) socket.emit('room-created', clientRoom);
+        else io.emit('room-created', clientRoom);
         callback && callback({ ok: true, room: clientRoom });
       } catch (error) {
         console.error('Erreur create-room:', error);
-        callback && callback({ ok: false, error: (error as Error).message });
+        callback && callback({ ok: false, error: safeMessage(error) });
       }
     });
 
@@ -104,7 +124,7 @@ function socketHandler(io: Server, wsAuth: any) {
         callback && callback({ ok: true, rooms: rooms.map(toClientRoom) });
       } catch (error) {
         console.error('Erreur list-rooms:', error);
-        callback && callback({ ok: false, error: (error as Error).message });
+        callback && callback({ ok: false, error: safeMessage(error) });
       }
     });
 
@@ -116,12 +136,12 @@ function socketHandler(io: Server, wsAuth: any) {
         callback && callback({ ok: true, room: toClientRoom(room) });
       } catch (error) {
         console.error('Erreur find-room:', error);
-        callback && callback({ ok: false, error: (error as Error).message });
+        callback && callback({ ok: false, error: safeMessage(error) });
       }
     });
     socket.on('join-room', async (data, callback) => {
       try {
-        const { roomId, character, characterName } = data || {};
+        const { roomId, character, characterName, password } = data || {};
         if (!userData?.authenticated || !userData.userId) {
           return callback && callback({ ok: false, error: 'Authentification requise' });
         }
@@ -147,11 +167,18 @@ function socketHandler(io: Server, wsAuth: any) {
         // Si le joueur n'existe pas encore et que c'est un player, tenter l'ajout auto
         if (!isGM && !isPlayer) {
           try {
+            // Mot de passe de la salle (s'il y en a un) : vérifié avant toute inscription.
+            if (!(await roomService.checkJoinPassword(roomId, password))) {
+              const message = 'Mot de passe incorrect';
+              if (typeof callback === 'function') return callback({ ok: false, error: message });
+              socket.emit('error', { type: 'BAD_PASSWORD', message });
+              return;
+            }
             await roomService.addPlayerToRoom(roomId, userId, character || (characterName ? { name: characterName } : null));
             isPlayer = true;
           } catch (e) {
-            const errPayload = { type: 'JOIN_ERROR', message: (e as Error).message };
-            if (typeof callback === 'function') return callback({ ok: false, error: (e as Error).message });
+            const errPayload = { type: 'JOIN_ERROR', message: safeMessage(e) };
+            if (typeof callback === 'function') return callback({ ok: false, error: safeMessage(e) });
             socket.emit('error', errPayload);
             return;
           }
@@ -205,8 +232,8 @@ function socketHandler(io: Server, wsAuth: any) {
 
       } catch (error) {
         console.error('Erreur lors de la connexion à la room:', error);
-        if (typeof callback === 'function') return callback({ ok: false, error: (error as Error).message });
-        socket.emit('error', { type: 'JOIN_ERROR', message: (error as Error).message });
+        if (typeof callback === 'function') return callback({ ok: false, error: safeMessage(error) });
+        socket.emit('error', { type: 'JOIN_ERROR', message: safeMessage(error) });
       }
     });
 
@@ -227,6 +254,10 @@ function socketHandler(io: Server, wsAuth: any) {
           return socket.emit('error', { type: 'ACCESS_DENIED', message: 'Accès refusé' });
         }
 
+        if (Buffer.byteLength(JSON.stringify(character)) > MAX_CHARACTER_BYTES) {
+          return callback && callback({ ok: false, error: 'Fiche de personnage trop volumineuse' });
+        }
+
         // Met à jour le personnage via PlayerInRoom
         const player = await roomService.getPlayerInRoom(roomId, userId);
         if (!player) {
@@ -235,13 +266,16 @@ function socketHandler(io: Server, wsAuth: any) {
   player.character = character;
   // Utilise le repository pour sauvegarder
   await roomService['playerRepo'].save(player);
-  io.to(roomId).emit('character-updated', { roomId, player });
-  callback && callback({ ok: true, player });
+  // L'entité `player` embarque `user` (hash du mot de passe) et `room` (mot de passe de la salle) : on ne diffuse
+  // jamais l'entité, uniquement un DTO.
+  const safePlayer = toPlayerDto(player, { includeCharacter: true });
+  io.to(roomId).emit('character-updated', { roomId, player: safePlayer });
+  callback && callback({ ok: true, player: safePlayer });
 
       } catch (error) {
         console.error('Erreur update-character:', error);
-        if (typeof callback === 'function') return callback({ ok: false, error: (error as Error).message });
-        socket.emit('error', { type: 'CHARACTER_UPDATE_ERROR', message: (error as Error).message });
+        if (typeof callback === 'function') return callback({ ok: false, error: safeMessage(error) });
+        socket.emit('error', { type: 'CHARACTER_UPDATE_ERROR', message: safeMessage(error) });
       }
     });
 
@@ -324,7 +358,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur lors de l\'envoi du message:', error);
         socket.emit('error', { 
           type: 'CHAT_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });
@@ -388,7 +422,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur lors du changement de statut:', error);
         socket.emit('error', { 
           type: 'STATUS_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });
@@ -436,7 +470,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur lors de l\'action GM:', error);
         socket.emit('error', { 
           type: 'GM_ACTION_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });
@@ -463,8 +497,8 @@ function socketHandler(io: Server, wsAuth: any) {
 
       } catch (error) {
         console.error('Erreur set-current-scene:', error);
-  if (typeof callback === 'function') return callback({ ok: false, error: (error as Error).message });
-  socket.emit('error', { type: 'SCENE_SET_ERROR', message: (error as Error).message });
+  if (typeof callback === 'function') return callback({ ok: false, error: safeMessage(error) });
+  socket.emit('error', { type: 'SCENE_SET_ERROR', message: safeMessage(error) });
       }
     });
 
@@ -512,7 +546,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur lors de l\'action joueur:', error);
         socket.emit('error', { 
           type: 'PLAYER_ACTION_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });
@@ -598,7 +632,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur lors du lancer de dés:', error);
         socket.emit('error', { 
           type: 'DICE_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });
@@ -660,7 +694,7 @@ function socketHandler(io: Server, wsAuth: any) {
         console.error('Erreur récupération utilisateurs room:', error);
         socket.emit('error', { 
           type: 'USERS_ERROR',
-          message: (error as Error).message
+          message: safeMessage(error)
         });
       }
     });

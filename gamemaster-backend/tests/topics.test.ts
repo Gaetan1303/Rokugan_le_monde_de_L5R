@@ -24,8 +24,9 @@ test('visibilité : privé = tout sauf monde, lieu, table', () => {
   assert.equal(isPrivateTarget({ kind: 'admin' }), true);
 });
 
-test('la séquence de la table est partagée avec son canal /gm', () => {
-  assert.equal(scopeOf({ kind: 'table', tableId: 't' }), scopeOf({ kind: 'tableGm', tableId: 't' }));
+test('le canal /gm a sa propre séquence (les joueurs ne voient jamais de trou)', () => {
+  assert.notEqual(scopeOf({ kind: 'table', tableId: 't' }), scopeOf({ kind: 'tableGm', tableId: 't' }));
+  assert.equal(scopeOf({ kind: 'tableGm', tableId: 't' }), 'tablegm:t');
   assert.notEqual(scopeOf({ kind: 'user', userId: 'a' }), scopeOf({ kind: 'user', userId: 'b' }));
 });
 

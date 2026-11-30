@@ -1,28 +1,19 @@
-/**
- * [DEV SENIOR] Routes Room - expose les endpoints REST pour la gestion des rooms multijoueurs.
- * - Mapping direct vers le contrôleur, endpoints pour accès, stats, création, etc.
- * - Adapter les routes selon l'évolution des besoins métier et la structure des rooms.
- */
-
-// [IMPORTS] Import des modules Express et du contrôleur Room
 import { Router } from 'express';
 import { RoomController } from '../controllers/RoomController.js';
 
-// [ROUTER] Instanciation du routeur Express pour centraliser les endpoints
+/**
+ * Toutes ces routes exigent un JWT (portail apiAuthGate dans server.ts).
+ * Les routes statiques sont déclarées AVANT `/:roomId`, sinon `stats` serait lu comme un identifiant.
+ */
 const router = Router();
 
-router.get('/', RoomController.getPublicRooms);
-router.get('/stats', RoomController.getAllRooms); // à adapter si stats spécifique
-router.get('/gm/:gmId', RoomController.getRoomsByGM);
-router.get('/player/:playerId', RoomController.getRoomsByPlayer);
-router.get('/:roomId', RoomController.getRoomById);
+router.get('/', RoomController.listPublic);
+router.get('/stats', RoomController.stats);
+router.get('/mine', RoomController.listMine);
+router.get('/gm/:gmId', RoomController.listOwn);
+router.get('/player/:playerId', RoomController.listOwn);
+router.get('/:roomId', RoomController.getById);
 router.post('/', RoomController.createRoom);
+router.post('/:roomId/players', RoomController.addPlayer);
 
-// Ajout d'un joueur ou MJ à une room
-// POST /api/rooms/:roomId/players
-router.post('/:roomId/players', RoomController.addPlayerToRoom);
-// [MAPPING] Mapping des endpoints vers les méthodes du contrôleur Room
-// ...ajouter les autres routes en appelant les méthodes du contrôleur
-
-// [EXPORT] Export du routeur principal pour intégration dans le serveur
 export default router;

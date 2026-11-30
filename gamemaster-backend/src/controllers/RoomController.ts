@@ -1,93 +1,168 @@
-/**
- * [DEV SENIOR] Contrôleur Room - gestion des rooms multijoueurs, accès, création et stats.
- * - Centralise la logique métier liée aux rooms, appels aux services, validation des accès.
- * - Respecter la séparation des responsabilités et documenter toute évolution majeure.
- */
-
-// [IMPORTS] Import des modèles et services nécessaires
 import type { Request, Response } from 'express';
-import { Room } from '../models/Room.js';
-import { RoomService } from '../services/roomService.js';
-
-// [SERVICE] Instanciation du service Room pour centraliser la logique métier
 import { roomService } from '../services/roomService.js';
 import { routeParam } from '../utils/httpParams.js';
+import { isRoomMember, toPlayerDto, toRoomDetailDto, toRoomSummaryDto } from '../dto/room.js';
+import { RoomError, ROOM_ERROR_HTTP_STATUS } from '../services/roomErrors.js';
+import { InvalidRoomPasswordError } from '../services/roomPassword.js';
+import { AppDataSource } from '../data-source.js';
+import { appendEvent } from '../services/eventService.js';
+import { defaultRealmId } from '../realtime/config.js';
 
-// [CONTROLLER] Classe RoomController - expose les méthodes REST pour la gestion des rooms
-export class RoomController {
-  static async createRoom(req: Request, res: Response) {
-    const { name, gmId, scenarioId, isPrivate, password } = req.body;
-    // Validation du nom de la salle (univers Rokugan)
-    if (!name || typeof name !== 'string' || name.trim() === '') {
-      return res.status(400).json({ error: "Un samouraï ne peut entrer dans une salle sans nom. Veuillez honorer la tradition en nommant votre salle." });
-    }
-    // Vérification du token (authentification)
-    if (!req.headers.authorization) {
-      return res.status(401).json({ error: "Vous n'êtes pas autorisé à pénétrer dans cette salle sans l'autorisation du Champion d'Émeraude." });
-    }
+/**
+ * Tables (rooms). Règles de sécurité :
+ *  - l'identité vient TOUJOURS du JWT (`req.user`), jamais du body ;
+ *  - aucune entité TypeORM n'est renvoyée : uniquement des DTO (voir dto/room.ts) ;
+ *  - les erreurs internes ne sont jamais détaillées au client.
+ * Ces routes sont protégées par le portail d'authentification de server.ts (apiAuthGate).
+ */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_CHARACTER_BYTES = 200_000;
+
+function fail(res: Response, err: unknown) {
+  if (err instanceof RoomError) return res.status(ROOM_ERROR_HTTP_STATUS[err.code]).json({ ok: false, error: err.message });
+  if (err instanceof InvalidRoomPasswordError) return res.status(400).json({ ok: false, error: err.message });
+  console.error('[ROOMS]', err);
+  return res.status(500).json({ ok: false, error: 'Erreur serveur' });
+}
+
+const bad = (res: Response, error: string) => res.status(400).json({ ok: false, error });
+
+async function summaries(rooms: any[]) {
+  const protectedIds = await roomService.passwordProtectedIds(rooms.map((r) => r.id));
+  return rooms.map((r) => toRoomSummaryDto(r, { requiresPassword: protectedIds.has(r.id) }));
+}
+
+export const RoomController = {
+  /** POST /api/rooms : le MJ est l'utilisateur authentifié. */
+  async createRoom(req: Request, res: Response) {
     try {
-      const room = await roomService.createRoom({ name, gmId, scenarioId, isPrivate, password });
-      res.status(201).json(room);
+      const { name, isPrivate, password, maxPlayers, scenarioId } = req.body ?? {};
+      if (typeof name !== 'string' || !name.trim() || name.trim().length > 100) return bad(res, 'Nom de table invalide (1 à 100 caractères)');
+      if (isPrivate !== undefined && typeof isPrivate !== 'boolean') return bad(res, 'isPrivate doit être un booléen');
+      if (password !== undefined && password !== null && typeof password !== 'string') return bad(res, 'Mot de passe invalide');
+      if (maxPlayers !== undefined && (!Number.isInteger(maxPlayers) || maxPlayers < 1 || maxPlayers > 12)) return bad(res, 'maxPlayers doit être un entier de 1 à 12');
+      if (scenarioId !== undefined && (typeof scenarioId !== 'string' || !UUID_RE.test(scenarioId))) return bad(res, 'scenarioId invalide');
+
+      const created = await roomService.createRoom({
+        name: name.trim(),
+        gmId: req.user!.id,
+        scenarioId,
+        isPrivate,
+        password: typeof password === 'string' ? password : null,
+        maxPlayers,
+      });
+      const room = await roomService.getRoomById(created.id);
+      return res.status(201).json({ ok: true, room: toRoomDetailDto(room, req.user!.id, { requiresPassword: !!password }) });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      return fail(res, err);
     }
-  }
+  },
+
+  /** GET /api/rooms : tables publiques (résumés, sans fiches de personnage). */
+  async listPublic(_req: Request, res: Response) {
+    try {
+      return res.json({ ok: true, rooms: await summaries(await roomService.getPublicRooms()) });
+    } catch (err) {
+      return fail(res, err);
+    }
+  },
+
+  /** GET /api/rooms/stats : compteurs agrégés uniquement. */
+  async stats(_req: Request, res: Response) {
+    try {
+      return res.json({ ok: true, stats: await roomService.getStats() });
+    } catch (err) {
+      return fail(res, err);
+    }
+  },
+
+  /** GET /api/rooms/mine : mes tables (comme MJ ou comme joueur). */
+  async listMine(req: Request, res: Response) {
+    try {
+      const me = req.user!.id;
+      const [asGm, asPlayer] = await Promise.all([roomService.getRoomsByGM(me), roomService.getRoomsByPlayer(me)]);
+      const unique = [...new Map([...asGm, ...asPlayer].map((r) => [r.id, r])).values()];
+      return res.json({ ok: true, rooms: await summaries(unique) });
+    } catch (err) {
+      return fail(res, err);
+    }
+  },
+
+  /** GET /api/rooms/gm/:gmId et /player/:playerId : uniquement pour soi-même. */
+  async listOwn(req: Request, res: Response) {
+    const target = routeParam(req.params.gmId ?? req.params.playerId);
+    if (target !== req.user!.id) return res.status(403).json({ ok: false, error: 'Accès refusé' });
+    return RoomController.listMine(req, res);
+  },
+
+  /** GET /api/rooms/:roomId : une table privée n'existe que pour ses membres (404 sinon). */
+  async getById(req: Request, res: Response) {
+    try {
+      const roomId = routeParam(req.params.roomId);
+      if (!UUID_RE.test(roomId)) return bad(res, 'roomId invalide');
+      const room = await roomService.getRoomById(roomId);
+      const me = req.user!.id;
+      if (!room || (room.isPrivate && !isRoomMember(room, me))) {
+        return res.status(404).json({ ok: false, error: 'Room non trouvée' });
+      }
+      const protectedIds = await roomService.passwordProtectedIds([room.id]);
+      return res.json({ ok: true, room: toRoomDetailDto(room, me, { requiresPassword: protectedIds.has(room.id) }) });
+    } catch (err) {
+      return fail(res, err);
+    }
+  },
 
   /**
-   * Ajoute un joueur ou MJ à une room (POST /api/rooms/:roomId/players)
-   * Body: { userId, role }
+   * POST /api/rooms/:roomId/players
+   *  - soi-même : rejoindre (mot de passe exigé s'il y en a un), toujours en tant que `player` ;
+   *  - un autre utilisateur, ou le rôle `gm` : réservé au MJ de la table.
    */
-  static async addPlayerToRoom(req: Request, res: Response) {
+  async addPlayer(req: Request, res: Response) {
     try {
-      const { userId, role } = req.body;
       const roomId = routeParam(req.params.roomId);
-      // Vérification du token (authentification)
-      if (!req.headers.authorization) {
-        return res.status(401).json({ success: false, message: "Vous n'êtes pas autorisé à rejoindre la salle sans l'autorisation du Champion d'Émeraude." });
+      if (!UUID_RE.test(roomId)) return bad(res, 'roomId invalide');
+      const { userId, role = 'player', password, character } = req.body ?? {};
+      if (role !== 'player' && role !== 'gm') return bad(res, 'role invalide');
+      if (userId !== undefined && (typeof userId !== 'string' || !UUID_RE.test(userId))) return bad(res, 'userId invalide');
+      if (character !== undefined && (typeof character !== 'object' || character === null || Buffer.byteLength(JSON.stringify(character)) > MAX_CHARACTER_BYTES)) {
+        return bad(res, 'Fiche de personnage invalide ou trop volumineuse');
       }
-      if (!userId || !role) {
-        return res.status(400).json({ success: false, message: "L'identité et le rôle sont requis pour rejoindre la cour de Rokugan." });
+
+      const room = await roomService.getRoomById(roomId);
+      if (!room) return res.status(404).json({ ok: false, error: 'Room non trouvée' });
+
+      const me = req.user!.id;
+      const iAmGm = room.gm?.id === me || room.players.some((p) => p.user?.id === me && p.role === 'gm');
+      const target = userId ?? me;
+
+      if ((target !== me || role === 'gm') && !iAmGm) {
+        return res.status(403).json({ ok: false, error: 'Seul le MJ peut ajouter un autre joueur ou un co-MJ' });
       }
-      if (!["player", "gm"].includes(role)) {
-        return res.status(400).json({ success: false, message: `Le rôle '${role}' n'est pas reconnu par les traditions de l'Empire d'Émeraude. Seuls les samouraïs (player) ou les maîtres du jeu (gm) peuvent rejoindre la salle.` });
+      if (!iAmGm && !(await roomService.checkJoinPassword(roomId, password))) {
+        return res.status(403).json({ ok: false, error: 'Mot de passe incorrect' });
       }
-      // Appel du service métier (adapter selon la signature réelle)
-      const player = await roomService.addPlayerToRoom(roomId, userId, undefined, role);
-      return res.status(201).json({ success: true, player });
+
+      const player = await roomService.addPlayerToRoom(roomId, target, character, role);
+
+      // Annonce aux abonnés de la table. Au mieux : l'inscription est déjà enregistrée, un échec ici ne l'annule pas.
+      try {
+        await AppDataSource.transaction((m) =>
+          appendEvent(m, {
+            realmId: defaultRealmId(),
+            type: 'table.joined',
+            actorId: target,
+            data: { userId: target, userName: player.user?.name ?? 'Joueur' },
+            targets: [{ kind: 'table', tableId: roomId }],
+          }),
+        );
+      } catch (eventError) {
+        console.error('[ROOMS] table.joined non enregistré :', eventError);
+      }
+
+      return res.status(201).json({ ok: true, player: toPlayerDto(player, { includeCharacter: true }) });
     } catch (err) {
-      return res.status(500).json({ success: false, message: `Une ombre plane sur la salle : ${(err as Error).message}` });
+      return fail(res, err);
     }
-  }
-
-  static async getRoomById(req: Request, res: Response) {
-    const roomId = routeParam(req.params.id);
-    const room = await roomService.getRoomById(roomId);
-    if (room) {
-      res.json(room);
-    } else {
-      res.status(404).json({ error: 'Room not found' });
-    }
-  }
-
-  static async getAllRooms(_req: Request, res: Response) {
-    const rooms = await roomService.getAllRooms();
-    res.json(rooms);
-  }
-
-  static async getPublicRooms(_req: Request, res: Response) {
-    const rooms = await roomService.getPublicRooms();
-    res.json(rooms);
-  }
-
-  static async getRoomsByGM(req: Request, res: Response) {
-    const gmId = routeParam(req.params.gmId);
-    const rooms = await roomService.getRoomsByGM(gmId);
-    res.json(rooms);
-  }
-
-  static async getRoomsByPlayer(req: Request, res: Response) {
-    const playerId = routeParam(req.params.playerId);
-    const rooms = await roomService.getRoomsByPlayer(playerId);
-    res.json(rooms);
-  }
-}
+  },
+};

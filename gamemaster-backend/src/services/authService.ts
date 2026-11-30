@@ -11,6 +11,13 @@ if (process.env.NODE_ENV === 'production' && !configuredSecret) {
 
 const JWT_SECRET = configuredSecret || 'development-only-secret-change-me';
 
+// Hash factice : on compare toujours un mot de passe, même si l'utilisateur n'existe pas, pour que le temps de
+// réponse ne révèle pas si un email est inscrit.
+const DUMMY_HASH = bcrypt.hashSync('mot-de-passe-factice-pour-temps-constant', 10);
+
+// Message identique pour « email inconnu » et « mauvais mot de passe » (pas d'énumération de comptes).
+const INVALID_CREDENTIALS = 'Identifiants invalides';
+
 export interface AuthTokenPayload extends JwtPayload {
   id: string;
   name: string;
@@ -48,12 +55,15 @@ export class AuthService {
   async login(email: string, password: string) {
     const userRepo = AppDataSource.getRepository(User);
     const normalizedEmail = email.trim().toLowerCase();
-    const user = await userRepo.findOneBy({ email: normalizedEmail });
+    // `password` est en `select: false` : il faut le demander explicitement.
+    const user = await userRepo
+      .createQueryBuilder('user')
+      .addSelect('user.password')
+      .where('user.email = :email', { email: normalizedEmail })
+      .getOne();
 
-    if (!user) return { ok: false, error: 'Utilisateur non trouvé' };
-
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return { ok: false, error: 'Mot de passe incorrect' };
+    const valid = await bcrypt.compare(password, user?.password ?? DUMMY_HASH);
+    if (!user || !valid) return { ok: false, error: INVALID_CREDENTIALS };
 
     return {
       ok: true,

@@ -55,9 +55,9 @@ const publish = (target: Parameters<typeof topicFor>[1], label: string) => {
 };
 
 const gm = await signup('mj'); const player = await signup('alice'); const outsider = await signup('eve');
-const room = await j('/api/rooms', { method: 'POST', body: JSON.stringify({ name: 'Table test', gmId: gm.id }) }, gm.token);
+const room = await j('/api/rooms', { method: 'POST', body: JSON.stringify({ name: 'Table test' }) }, gm.token);
 assert.equal(room.status, 201, `création room: ${JSON.stringify(room.body)}`);
-const roomId = room.body.id as string;
+const roomId = (room.body.room?.id ?? room.body.id) as string;
 const add = await j(`/api/rooms/${roomId}/players`, { method: 'POST', body: JSON.stringify({ userId: player.id, role: 'player' }) }, gm.token);
 assert.equal(add.status, 201, `ajout joueur: ${JSON.stringify(add.body)}`);
 console.log(`table ${roomId} créée, mode ${cfg.authMode}`);

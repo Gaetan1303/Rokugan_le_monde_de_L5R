@@ -21,12 +21,16 @@ import roomRoutes from './routes/room.routes.js';
 import referenceRoutes from './routes/referenceRoutes.js';
 import scenarioRoutes from './routes/scenarioRoutes.js';
 import frontendRoutes from './routes/frontendRoutes.js';
-import authRoutes from './routes/authRoutes.js';
+import authRoutes, { loginHandler } from './routes/authRoutes.js';
+import { loginLimiter } from './middleware/authLimiters.js';
+import { apiAuthGate, requireRole } from './middleware/requireAuth.js';
 import realtimeRoutes from './routes/realtimeRoutes.js';
+import tableRoutes from './routes/tableRoutes.js';
 import { startRealtime, stopRealtime } from './realtime/index.js';
 import { collectStartupWarnings } from './startupChecks.js';
 import { formatDbError, initializeWithRetry } from './dbDiagnostics.js';
 import { decideDbSsl } from './dbSsl.js';
+import { schemaDrift } from './dbMigrations.js';
 import pnjRoutes from './routes/pnjRoutes.js';
 import socketHandler from './services/socketHandler.js';
 import { home } from './controllers/HomeController.js';
@@ -113,6 +117,10 @@ app.use(securityLogger);
 // [SECURITE] Rate limiting global sur toutes les routes API pour limiter les abus
 app.use('/api', apiLimiter);
 
+// [SECURITE] Portail d'authentification : tout /api exige un JWT valide, sauf /health, /ping et /auth/*.
+// Liste blanche (voir isPublicApiRoute) : une route ajoutée plus tard est protégée par défaut.
+app.use('/api', apiAuthGate);
+
 // [INFRA] Mise à disposition des fichiers statiques (favicon, assets, etc.)
 app.use(express.static('public'));
 
@@ -126,6 +134,9 @@ app.use('/api/auth', authRoutes);
 // [ROUTAGE] Temps réel Mercure : jeton d'abonnement (JWT requis, voir realtimeRoutes)
 app.use('/api/realtime', realtimeRoutes);
 
+// [ROUTAGE] Actions de table (chat, jets de dés, scène, resynchronisation) : écrivent dans le journal d'événements
+app.use('/api/tables', tableRoutes);
+
 // [ROUTAGE] API PNJ/lore, après la chaîne de sécurité HTTP.
 app.use('/api/pnj', pnjRoutes);
 
@@ -133,7 +144,8 @@ app.use('/api/pnj', pnjRoutes);
 app.use('/api/rooms', strictLimiter);
 app.use('/api/rooms', roomRoutes);
 app.use('/api/scenarios', strictLimiter);
-app.use('/api/scenarios', scenarioRoutes);
+// Les scénarios contiennent des secrets de MJ (PNJ, intrigues) et n'ont pas de propriétaire : rôle GM requis.
+app.use('/api/scenarios', requireRole('GM'), scenarioRoutes);
 
 
 // [ROUTAGE] Endpoints pour les pages statiques et la documentation de référence
@@ -145,18 +157,7 @@ app.options('/login', (req: Request, res: Response) => {
   // Permettre le preflight CORS
   res.sendStatus(204);
 });
-app.post('/login', async (req: Request, res: Response) => {
-  try {
-    const { email, password } = req.body;
-    const auth = new AuthService();
-    const result = await auth.login(email, password);
-    if (!result.ok) return res.status(401).json(result);
-    res.json(result);
-  } catch (e: any) {
-    console.error('Error /login alias:', e);
-    res.status(500).json({ ok: false, error: 'Erreur serveur' });
-  }
-});
+app.post('/login', loginLimiter, loginHandler);
 // [ROUTAGE] Route d'accueil
 app.get('/', home);
 
@@ -176,9 +177,8 @@ app.get('/api/ping', (req: Request, res: Response) => {
   res.status(200).json({ pong: true, timestamp: new Date().toISOString() });
 });
 
-// [MONITORING] Endpoint pour récupérer les statistiques serveur (à sécuriser en production)
-app.get('/api/stats', (req: Request, res: Response) => {
-  // Note: En production, protéger cette route avec authentification
+// [MONITORING] Statistiques serveur : réservées au rôle GM (après le portail d'authentification)
+app.get('/api/stats', requireRole('GM'), (req: Request, res: Response) => {
   const stats = {
     websocket: wsAuth.getConnectionStats(),
     timestamp: new Date().toISOString()
@@ -242,6 +242,14 @@ initializeWithRetry(AppDataSource, {
   .then(() => {
     console.log(' Connexion à la base de données PostgreSQL réussie !');
     startRealtime(AppDataSource);
+    // Avertit si la base n'est pas conforme aux entités (migration oubliée). Ne bloque jamais le démarrage.
+    if (process.env.DB_SYNCHRONIZE !== 'true') {
+      schemaDrift(AppDataSource)
+        .then((diff) => {
+          if (diff.length > 0) console.warn(`[DB] Le schéma de la base diffère des entités (${diff.length} requête(s) en attente). Lance : npm run db:status puis npm run db:generate`);
+        })
+        .catch((e) => console.warn('[DB] Vérification du schéma impossible :', (e as Error).message));
+    }
     server.listen(PORT, () => {
       console.log('');
       console.log('====================================');

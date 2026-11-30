@@ -16,3 +16,9 @@ log/
 
 # Compilation des tests d'intégration
 .tmp-integration/
+
+# Fichiers compilés : ne jamais les versionner dans src/
+src/**/*.js
+src/**/*.js.map
+src/**/*.d.ts
+src/**/*.d.ts.map

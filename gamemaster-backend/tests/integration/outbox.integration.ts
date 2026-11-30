@@ -10,8 +10,6 @@
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { DataSource } from 'typeorm';
 import { EventLog } from '../../src/models/EventLog.js';
 import { EventSequence } from '../../src/models/EventSequence.js';
@@ -159,13 +157,7 @@ test('dispatcher : publie le lot et marque les lignes', { skip }, async () => {
   assert.equal(await ds.getRepository(Outbox).countBy({ status: 'published' }), 5);
 });
 
-test('verrou « ajout seul » du journal (docs/sql/001)', { skip }, async () => {
-  // Une fois compilé, ce fichier est dans .tmp-integration/tests/integration/ : la racine du backend est 3 niveaux plus haut.
-  await ds.query(readFileSync(fileURLToPath(new URL('../../../docs/sql/001_event_log_append_only.sql', import.meta.url)), 'utf8'));
-  await assert.rejects(ds.query(`UPDATE event_log SET type = 'x'`), /ajout seul/);
-  await assert.rejects(ds.query(`DELETE FROM event_log`), /ajout seul/);
-  await append('r10', 'q'); // l'INSERT reste permis
-});
+// Le verrou « ajout seul » de event_log (trigger) est une migration : testé dans migrations.integration.ts.
 
 // ---- Chaîne complète : transaction → outbox → dispatcher → VRAI hub → abonné ----
 const mcfg = process.env.MERCURE_URL ? loadRealtimeConfig(process.env) : null;

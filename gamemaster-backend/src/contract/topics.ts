@@ -63,8 +63,10 @@ export function scopeOf(target: EventTarget): string {
   switch (target.kind) {
     case 'world': return 'world';
     case 'clan': return `clan:${safeId(target.clanId)}`;
-    case 'table':
-    case 'tableGm': return `table:${safeId(target.tableId)}`; // /gm partage la séquence de la table
+    case 'table': return `table:${safeId(target.tableId)}`;
+    // Séquence PROPRE au canal MJ : sinon, chaque jet caché ferait un « trou » dans la séquence vue par les joueurs,
+    // et leur client tenterait indéfiniment de le combler.
+    case 'tableGm': return `tablegm:${safeId(target.tableId)}`;
     case 'place': return `place:${safeId(target.placeId)}`;
     case 'user': return `user:${safeId(target.userId)}`;
     case 'admin': return 'admin';

@@ -80,7 +80,7 @@ const apiLimiter = rateLimit({
 // Rate limiter strict pour les routes sensibles (création de room, etc.)
 const strictLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 min
-  max: 20, // max 20 requêtes
+  max: parseInt(process.env.STRICT_RATE_LIMIT_MAX ?? '20'), // 20 requêtes par défaut (STRICT_RATE_LIMIT_MAX pour régler)
   message: {
     success: false,
     message: 'Trop de tentatives. Action temporairement bloquée.'

@@ -8,8 +8,10 @@ export class User {
   @Column({ type: 'varchar', unique: true })
   email!: string;
 
-  @Column({ type: 'varchar', length: 255 })
-  password!: string; // Store hashed password only
+  // Hash bcrypt uniquement. `select: false` : jamais chargé par défaut, donc jamais sérialisé par accident.
+  // Pour le lire (connexion) : createQueryBuilder('user').addSelect('user.password').
+  @Column({ type: 'varchar', length: 255, select: false })
+  password!: string;
 
   @Column({ type: 'varchar', length: 50 })
   name!: string; // Nom de l'utilisateur

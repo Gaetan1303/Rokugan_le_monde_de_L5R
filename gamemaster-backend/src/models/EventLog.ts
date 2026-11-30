@@ -8,7 +8,7 @@ const bigintToNumber = {
 /**
  * Journal d'événements en AJOUT SEUL : ne jamais faire d'UPDATE ni de DELETE.
  * Une correction passe par un nouvel événement compensatoire.
- * (Voir docs/sql/001_event_log_append_only.sql pour le verrou en base.)
+ * (Le verrou est posé par la migration EventLogAppendOnly : UPDATE et DELETE sont refusés par PostgreSQL.)
  */
 @Entity('event_log')
 @Index(['realmId', 'scope', 'seq'], { unique: true })

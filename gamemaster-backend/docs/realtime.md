@@ -98,12 +98,53 @@ Dans les deux cas, le jeton expire (`MERCURE_SUBSCRIBER_TTL_SECONDS`, 15 min par
 Le front doit : dédoublonner par `eventId`, ordonner par `seq` dans chaque portée (`scope`), et recharger l'état
 par `GET` s'il constate un trou.
 
+## Actions de table (API)
+
+Le client **demande**, le serveur **décide** : rôle vérifié, jet tiré côté serveur, événement écrit dans le journal
+(même transaction que l'effet), puis publié sur Mercure. JWT exigé sur toutes ces routes.
+
+| Route | Qui | Effet |
+|---|---|---|
+| `POST /api/tables/:id/chat` `{text, channel?}` | membre | `chat.message` (500 caractères max, auteur imposé par le jeton) |
+| `POST /api/tables/:id/rolls` `{rolled, kept, modifier?, tn?, explode?, emphasis?, label?, hidden?}` | membre ; `hidden` : MJ | `dice.rolled`, tiré **côté serveur** ; tout résultat envoyé par le client est ignoré |
+| `POST /api/tables/:id/scene` `{sceneIndex, title?}` | MJ | met à jour la table + `scene.changed` |
+| `GET /api/tables/:id/events?afterSeq=&limit=&scope=` | membre ; `scope=gm` : MJ | resynchronisation (voir ci-dessous) |
+| `POST /api/rooms/:id/players` | voir `SECURITE.md` | ajoute aussi `table.joined` |
+
+Limites anti-spam : 20 messages / 10 s et 30 jets / min par joueur et par table (`TABLE_CHAT_RATE_LIMIT`,
+`TABLE_ROLL_RATE_LIMIT`). Un jet `hidden` n'est publié que sur le canal `/gm`.
+
+### Deux séquences par table
+
+| `scope` | Contenu | Visible par |
+|---|---|---|
+| `table:{id}` | chat, jets publics, scène, arrivées | tous les membres |
+| `tablegm:{id}` | jets cachés | le MJ seul |
+
+Le canal MJ a **sa propre numérotation** : sinon chaque jet caché laisserait un « trou » dans la séquence vue par les
+joueurs, et leur client tenterait indéfiniment de le combler.
+
+### Côté client : `EventOrderer` (src/contract/feed.ts)
+
+Module sans dépendance, à copier tel quel dans le front. Il ordonne par `seq`, ignore les doublons et déclare un trou
+(`onGap`) quand un événement manque. Une portée jamais vue est supposée commencer à 1 : un premier événement tardif
+déclenche un rechargement depuis 0 au lieu de perdre silencieusement les précédents.
+
+```ts
+const feed = new EventOrderer({
+  onEvent: (e) => store.apply(e),
+  onGap: async (scope, afterSeq) => (await get(`/api/tables/${id}/events?afterSeq=${afterSeq}`)).events.forEach((e) => feed.push(e)),
+});
+(await get(`/api/tables/${id}/events?afterSeq=0&limit=200`)).events.forEach((e) => feed.push(e));  // historique (paginer si hasMore)
+source.onmessage = (m) => feed.push(JSON.parse(m.data));                                            // flux Mercure
+```
+
 ## Garanties et limites
 
 - Livraison **au moins une fois**. L'ordre est respecté dans le cas normal ; après un échec de publication, une
   reprise peut inverser deux événements : se fier à `seq`, pas à l'ordre d'arrivée.
-- `event_log` est en ajout seul : verrou SQL dans `docs/sql/001_event_log_append_only.sql` (à intégrer à la
-  migration S1-1). Une correction passe par un événement compensatoire.
+- `event_log` est en ajout seul : un trigger PostgreSQL (migration `EventLogAppendOnly`) refuse UPDATE et DELETE. Une
+  correction passe par un événement compensatoire. Le schéma évolue par migrations (voir `MIGRATIONS.md`).
 - Le dispatcher peut tourner sur plusieurs instances (bail + `FOR UPDATE SKIP LOCKED`).
 
 ## Tests
@@ -112,8 +153,10 @@ par `GET` s'il constate un trou.
 |---|---|---|
 | `npm test` | rien | typecheck + tests unitaires (contrat, jetons, publisher, dispatcher, dés, middleware) |
 | `npm run test:e2e` | un hub Mercure (`MERCURE_URL`, clés) | isolation des topics privés, jetons invalides, droits de publication |
+| `npm run test:tables` | serveur + base + hub (`MERCURE_AUTH_MODE=bearer`) | chat, jets, scène, resynchronisation, jet caché, isolation, anti-spam, avec le vrai flux Mercure |
+| `npm run test:security` | un serveur lancé (voir `SECURITE.md`) | attaques REST et Socket.IO |
 | `npm run test:session` | un serveur lancé (`API_URL`), un hub, une base | parcours complet : inscription → connexion → table → `/api/realtime/session` → abonnement au hub → réception, en mode `cookie` et `bearer` |
-| `npm run test:integration` | `INTEGRATION_DATABASE_URL` (+ `MERCURE_URL` pour la chaîne complète) | SQL réel : séquences sous concurrence, rollback, outbox, bail, verrou « ajout seul » |
+| `npm run test:integration` | `INTEGRATION_DATABASE_URL` (+ `MERCURE_URL` pour la chaîne complète) | SQL réel : séquences sous concurrence, rollback, outbox, bail, **migrations** (voir `MIGRATIONS.md`) |
 
 ⚠️ `test:integration` **vide** la base ciblée (`dropSchema`). Utilise une base dédiée aux tests.
 Les tests d'intégration sont compilés avec `tsc` (dossier `.tmp-integration/`) parce que TypeORM a besoin des

@@ -36,6 +36,12 @@ export interface RealtimeConfig {
   defaultRealmId: string;
 }
 
+/**
+ * Royaume utilisé tant que les instances multiples (ticket S8-4) n'existent pas. Fonctionne même si Mercure est
+ * désactivé : les événements sont alors écrits dans le journal, sans être publiés.
+ */
+export const defaultRealmId = (env: NodeJS.ProcessEnv = process.env): string => env.DEFAULT_REALM_ID?.trim() || 'default';
+
 export const LEGACY_COOKIE_NAME = 'mercureAuthorization';
 export const V1_COOKIE_NAME = '__Secure-mercure_access_token';
 /** Nom sans préfixe `__Secure-` pour le développement en HTTP (à déclarer avec `cookie_name` côté hub). */

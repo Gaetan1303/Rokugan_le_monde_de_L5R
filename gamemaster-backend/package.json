@@ -13,7 +13,13 @@
     "test:unit": "node --import tsx --test \"tests/**/*.test.ts\"",
     "test:e2e": "node --import tsx --test \"tests/e2e/*.e2e.ts\"",
     "test:integration": "tsc -p tsconfig.integration.json && node --test \".tmp-integration/tests/integration/*.integration.js\"",
-    "test:session": "node --import tsx tests/e2e/session.e2e.mts"
+    "test:session": "node --import tsx tests/e2e/session.e2e.mts",
+    "test:security": "node --import tsx tests/e2e/security.e2e.mts",
+    "test:tables": "node --import tsx tests/e2e/tables.e2e.mts",
+    "db:status": "tsx tools/db.ts status",
+    "db:migrate": "tsx tools/db.ts migrate",
+    "db:revert": "tsx tools/db.ts revert",
+    "db:generate": "tsx tools/db.ts generate"
   },
   "keywords": [
     "gamemaster",

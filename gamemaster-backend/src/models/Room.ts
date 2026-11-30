@@ -36,8 +36,10 @@ export class Room {
   @Column({ type: 'boolean', default: false })
   isPrivate!: boolean;
 
-  @Column({ type: 'varchar', nullable: true })
-  password!: string;
+  // Hash bcrypt (ou ancien mot de passe en clair, migré à la première vérification).
+  // `select: false` : jamais chargé par défaut. Voir RoomService.checkJoinPassword.
+  @Column({ type: 'varchar', nullable: true, select: false })
+  password!: string | null;
 
   @CreateDateColumn()
   createdAt!: Date;
