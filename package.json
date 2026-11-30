@@ -8,7 +8,7 @@
     "dev": "cd gamemaster-backend && nodemon src/server.js",
     "install": "cd gamemaster-backend && yarn install",
     "test": "cd gamemaster-backend && yarn test",
-    "build": "cd gamemaster-backend && yarn install && yarn build"
+    "build": "cd gamemaster-backend && yarn install --production=false && yarn build"
   },
   "keywords": [
     "gamemaster",
